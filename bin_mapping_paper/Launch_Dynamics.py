@@ -416,10 +416,7 @@ class SurfaceHoppingDynamics(Colt):
         # Launch
         #
         
-        from pysurf import user_plugins
-        from sys import path as sys_path
-        sys_path.append(user_plugins)
-        from vv_three_deco_fssh_lzsh_propagator import VelocityVerletPropagator, State
+        from pysurf.fssh.vv_three_deco_fssh_lzsh_propagator import VelocityVerletPropagator, State
         
         _prob = {'fssh': 'tully',
                  'lzsh': 'lz',
@@ -447,6 +444,7 @@ class SurfaceHoppingDynamics(Colt):
             prob    = _prob[method.lower()],
             #
             rescale_vel = 'momentum' if method == 'lzsh' else 'nacs',
+            rev_vel_no_hop = True,            # frustrated hops reverse the velocity (as before)
             coupling = 'non_coup' if method == 'lzsh' else 'nacs',
             method = 'Surface_Hopping' if nstates > 1 else 'Born_Oppenheimer',
             decoherence = 'EDC' if method == 'fssh' else 'No_DC',

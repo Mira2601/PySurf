@@ -90,10 +90,7 @@ def Statistics(i_traj, f_traj, diabatic):
         n_traj_completed += 1
         
         pop   = prop_db['currstate'][:].data
-        coeff = prop_db['coeff'][:].data
-        #
-        for j in range(ntimes):
-            coeff[j] = coeff[j].reshape((-1,1)).reshape((2,nstates)).T
+        coeff = prop_db['coeff'][:].data   # shape (ntimes, nstates, 2): real, imag
         #
         crd   = prop_db['crd'][:].data
                 

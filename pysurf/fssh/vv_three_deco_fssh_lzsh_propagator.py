@@ -21,6 +21,8 @@ from numpy import (
     sum,
     pi,
     eye,
+    argmax,
+    stack,
 )
 from random import uniform
 from time import time, ctime
@@ -33,18 +35,25 @@ from colt import Colt
 
 class VelocityVerletPropagator:
 
-    def __init__(self, state):
+    def __init__(self, state, spp=None):
+        """spp: optional ready-made SurfacePointProvider; if None, one is
+        built from spp.inp in the working directory.
+        state.tout (optional): output interval in the units of dt. If set,
+        results.db is written every round(tout/dt) steps instead of every step.
+        """
         self.state = state
         self.t = self.state.t
         self.dt = self.state.dt
         self.t_max = self.dt * self.state.mdsteps
+        self.tout = getattr(self.state, "tout", None)
         self.results = PrintResults()
+        self.results.save_every_step = self.tout is None
         if self.state.method == "Surface_Hopping":
-            self.electronic = SurfaceHopping(self.state)
+            self.electronic = SurfaceHopping(self.state, spp)
             if self.state.ncoeff[self.state.instate] == 0:
                 raise SystemExit("Wrong population for initial state")
         elif self.state.method == "Born_Oppenheimer":
-            self.electronic = BornOppenheimer(self.state)
+            self.electronic = BornOppenheimer(self.state, spp)
 
     def run(self):
 
@@ -57,6 +66,8 @@ class VelocityVerletPropagator:
         acce_old = self.accelerations(state, grad_old)
 
         results.print_head(state)
+        n_output = None if self.tout is None else max(1, round(self.tout / self.dt))
+        istep = 0
         while self.t <= self.t_max:
             """updating coordinates"""
             crd_new = self.positions(state, acce_old, self.dt)
@@ -69,6 +80,9 @@ class VelocityVerletPropagator:
             vel_new = self.velocities(state, acce_old, acce_new, self.dt)
             """updating variables"""
             acce_old = self.update_state(state, acce_new, crd_new, vel_new)
+            if n_output is not None and istep % n_output == 0:
+                results.save_db(self.t, state)
+            istep += 1
             self.t += self.dt
         results.print_bottom(state)
 
@@ -133,9 +147,12 @@ class BornOppenheimer:
 
     needed_properties = ["energy", "gradient"]
 
-    def __init__(self, state):
+    def __init__(self, state, spp=None):
         self.nstates = state.nstates
         self.natoms = state.natoms
+        if spp is not None:
+            self.spp = spp
+            return
         self.spp = SurfacePointProvider.from_questions(
             ["energy", "gradient"],
             self.nstates,
@@ -173,7 +190,8 @@ class BornOppenheimer:
     def new_surface(self, state, results, crd_new, t, dt):
         grad_new = self.get_gradient(crd_new, state.instate)
         results.print_bh_var(t, dt, state)  # printing variables
-        results.save_db(t, state)  # save variables in database
+        if results.save_every_step:
+            results.save_db(t, state)  # save variables in database
         state.ene = self.get_energy(crd_new)
         state.epot = state.ene[state.instate]
         state.ekin = self.cal_ekin(state.mass, state.vel)
@@ -202,7 +220,7 @@ class Propagator:
             for i in range(self.nstates):
                 g_diag.update({i: dot(u.T.conj()[i, :], u[:, i]).real * g_mch[i]})
             return g_diag
-        elif self.prob_name in ("tully", "lz", "lz_nacs"):
+        elif self.prob_name in ("tully", "lz", "lz_nacs", "mish"):
             return g_mch
 
     def _interpolator(self, new, old, index, substeps):
@@ -289,6 +307,14 @@ class Propagator:
         probs = maximum(probs, 0.0)
         tully = namedtuple("tully", "probs rho_old p_mch")
         return tully(probs, rho_old, p_mch)
+
+    def probabilities_mish(self, state):
+        """MISH: hop (probability 1) to the state with the largest amplitude."""
+        probs = zeros(self.nstates)
+        i_max = argmax(abs(state.ncoeff))
+        if i_max != state.instate:
+            probs[i_max] = 1.0
+        return probs
 
     def probabilities_diagonal(self, state, diag_prop):
         c_diag_dt = diag_prop.c_diag_new
@@ -383,6 +409,14 @@ class Propagator:
             grad_new = ene_cou_grad.grad
             result = namedtuple("result", "probs grad_new tully")
             return result(probs, grad_new, tully)
+        elif self.prob_name == "mish":
+            # coefficients are propagated as in Tully's scheme
+            ene_new = ene_cou_grad.ene
+            tully = self.probabilities_tully(state, vk_old, ene_new, dt)
+            grad_new = ene_cou_grad.grad
+            probs = self.probabilities_mish(state)
+            result = namedtuple("result", "probs grad_new tully")
+            return result(probs, grad_new, tully)
         elif self.prob_name == "lz" or self.prob_name == "lz_nacs":
             # ene_new = ene_cou_grad.ene
             lz = self.lz_select(state, dt)
@@ -396,7 +430,7 @@ class Propagator:
         if self.prob_name == "diagonal":
             grad_new = self.grad(u_grad)
             return grad_new
-        elif self.prob_name == "tully":
+        elif self.prob_name in ("tully", "mish"):
             grad_new = u_grad.grad
             return grad_new
         else:
@@ -454,7 +488,7 @@ class Propagator:
             ncoeff = dot(state.u, grad_probs.diag_prop.c_diag_new)
             self.check_coherence(state, ncoeff, hop, att, succ)
             state.rho = self.elec_density(state)
-        elif self.prob_name == "tully":
+        elif self.prob_name in ("tully", "mish"):
             c_rho_new = self.elec_density_new(
                 state, grad_probs.tully.rho_old, grad_probs.tully.p_mch
             )
@@ -472,6 +506,8 @@ class RescaleVelocity:
         self.mass = state.mass
         self.state_old = state.instate
         self.ene_new = ene_cou_grad.ene
+        self.prob = state.prob
+        self.c = state.ncoeff
         if self.rescale_vel == "nacs" == self.coupling:
             self.nac_new = ene_cou_grad.nac
             self.nac_old = state.nac
@@ -479,6 +515,18 @@ class RescaleVelocity:
             self.nac_old = ene_cou_grad.nac
 
     def direction(self, vel, state_new):
+        if self.rescale_vel == "nacs" == self.coupling and self.prob == "mish":
+            # MISH: coefficient-weighted NAC direction
+            c = self.c
+            first = self.nac_old[next(iter(self.nac_old))]
+            D = zeros((len(c), len(c)) + first.shape)
+            for (i, j) in self.nac_old.keys():
+                D[i, j] = 0.5 * (self.nac_old[i, j] + self.nac_new[i, j])
+            v = zeros_like(D[0, 0])
+            for i in range(len(c)):
+                v += (c[i].conj() * D[i, state_new] * c[state_new]).real
+                v -= (c[i].conj() * D[i, self.state_old] * c[self.state_old]).real
+            return v
         if self.rescale_vel == "nacs" == self.coupling:
             return (0.5) * (
                 self.nac_old[state_new, self.state_old]
@@ -559,14 +607,18 @@ class RescaleVelocity:
 
 class SurfaceHopping(BornOppenheimer):
 
-    def __init__(self, state):
+    def __init__(self, state, spp=None):
         self.nstates = state.nstates
         self.mass = state.mass
         self.natoms = state.natoms
         self.coupling = state.coupling
         self.vel_old = zeros_like(state.vel)
         self.prob = state.prob
-        if self.coupling == "nacs" and self.prob == "tully":
+        if self.prob == "mish" and self.coupling != "nacs":
+            raise ValueError("MISH requires coupling = nacs")
+        if spp is not None:
+            self.spp = spp
+        elif self.coupling == "nacs" and self.prob in ("tully", "mish"):
             needed_properties = ["energy", "gradient", "nacs"]
             self.spp = SurfacePointProvider.from_questions(
                 ["energy", "gradient", "nacs"],
@@ -700,6 +752,22 @@ class SurfaceHopping(BornOppenheimer):
         hop = None
         att = None
         succ = None
+        if self.prob == "mish":
+            # deterministic: hop to the dominant state if it is not the current one
+            state_new = state.instate
+            if max(probs) >= 0.1:
+                state_new = int(argmax(probs))
+                rescale = RescaleVelocity(state, ene_cou_grad)
+                hop = rescale.rescale_velocity(state, state_new)
+                att = "yes"
+                if hop == "not":
+                    state_new = state.instate
+                    succ = "not"
+                else:
+                    succ = "yes"
+            state.instate = state_new
+            sur_hop = namedtuple("sur_hop", "aleatory acc_probs state_new hop att succ")
+            return sur_hop(-1.0, probs[state_new], state_new, hop, att, succ)
         aleatory = uniform(0, 1)
         if self.coupling != "non_coup" and self.prob == "tully":
             acc_probs = cumsum(probs)
@@ -781,7 +849,8 @@ class SurfaceHopping(BornOppenheimer):
         state.ekin = self.cal_ekin(state.mass, state.vel)
         state.ene = ene_cou_grad.ene
         state.epot = state.ene[state.instate]
-        results.save_db(t, state)  # save variables in database
+        if results.save_every_step:
+            results.save_db(t, state)  # save variables in database
         results.print_var(t, dt, sur_hop, state)  # printing variables
         if self.coupling == "non_coup" or self.coupling == "semi_coup":
             ene_cou_grad = self.get_ene_cou_grad(crd_new, state.instate)
@@ -819,7 +888,7 @@ class State(Colt):
     states = 0 1 :: ilist
     ncoeff = 0.0 1.0 :: flist
     # diagonal probability is not working yet
-    prob = tully :: str :: tully, lz, lz_nacs     
+    prob = tully :: str :: tully, lz, lz_nacs, mish
     rescale_vel = :: str 
     rev_vel_no_hop = true :: bool :: true, false
     coupling = nacs :: str :: nacs, wf_overlap, non_coup, semi_coup
@@ -885,11 +954,16 @@ class State(Colt):
         self.states = states
         self.ncoeff = ncoeff
         self.prob = prob
-        self.rescale_vel = config["rescale_vel"].value
-        if config["rescale_vel"] == "momentum":
-            self.reduced_kene = config["rescale_vel"]["number_vdf"]
+        # config may be a Colt config or a plain dict of strings
+        rescale_cfg = config["rescale_vel"]
+        self.rescale_vel = getattr(rescale_cfg, "value", rescale_cfg)
+        if self.rescale_vel == "momentum":
+            try:
+                self.reduced_kene = rescale_cfg["number_vdf"]
+            except (TypeError, KeyError, IndexError):
+                self.reduced_kene = "false"
         self.coupling = coupling
-        if config["rescale_vel"] == "nacs":
+        if self.rescale_vel == "nacs":
             if self.coupling in ("wf_overlap, non_coup"):
                 raise SystemExit(
                     "Wrong coupling method or wrong rescaling velocity approach"
@@ -1044,6 +1118,7 @@ class PrintResults:
         self.gen_results = open("gen_results.out", "w")
         self.hopping = []
         self.tra_time = time()
+        self.save_every_step = True
 
     def norm_coeff(self, ncoeff):
         if isinstance(ncoeff, ndarray) != True:
@@ -1059,7 +1134,7 @@ class PrintResults:
             natoms = 1
         else:
             natoms = len(state.crd)
-        if state.method == "Surface_Hopping" and prob == "tully":
+        if state.method == "Surface_Hopping" and prob in ("tully", "mish"):
             if model:
                 db = PySurfDB.generate_database(
                     "results.db",
@@ -1072,6 +1147,7 @@ class PrintResults:
                         "epot",
                         "etot",
                         "populations",
+                        "coeff",
                         "currstate",
                     ],
                     dimensions={"nmodes": nmodes, "nstates": nstates},
@@ -1089,6 +1165,7 @@ class PrintResults:
                         "epot",
                         "etot",
                         "populations",
+                        "coeff",
                         "currstate",
                     ],
                     dimensions={"natoms": natoms, "nstates": nstates},
@@ -1096,6 +1173,8 @@ class PrintResults:
                 )
             db.set("currstate", state.instate)
             db.set("populations", self.norm_coeff(state.ncoeff))
+            ncoeff = array(state.ncoeff, dtype=complex128)
+            db.set("coeff", stack([ncoeff.real, ncoeff.imag], axis=-1))
         elif state.method == "Surface_Hopping" and prob in ("lz", "lz_nacs"):
             if model:
                 db = PySurfDB.generate_database(
@@ -1265,7 +1344,7 @@ class PrintResults:
 
     def print_var(self, t, dt, sur_hop, state):
         var = namedtuple("var", "steps t ekin epot etotal hopp random state")
-        if state.prob == "tully":
+        if state.prob in ("tully", "mish"):
             var = var(
                 int(t / dt),
                 t,

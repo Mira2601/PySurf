@@ -21,6 +21,7 @@ class PySurfDB(Database):
         "nmodes": None,
         "nactive": None,
         "three": 3,
+        "two": 2,
         "one": 1,
     }
 
@@ -29,6 +30,7 @@ class PySurfDB(Database):
         "nstates": None,
         "nmodes": None,
         "nactive": None,
+        "two": 2,
         "one": 1,
     }
 
@@ -51,6 +53,7 @@ class PySurfDB(Database):
         transmom  = double :: (frame, nstates, three)
         currstate = double :: (frame, one)
         populations = double :: (frame, nstates)
+        coeff     = double :: (frame, nstates, two)
         time      = double :: (frame, one)
         ekin      = double :: (frame, one)
         epot      = double :: (frame, one)
@@ -75,6 +78,7 @@ class PySurfDB(Database):
         energy    = double :: (frame, nstates)
         gradient  = double :: (frame, nactive, nmodes)
         populations = double :: (frame, nstates)
+        coeff     = double :: (frame, nstates, two)
         fosc      = double :: (frame, nstates)
         currstate = double :: (frame, one)
         time      = double :: (frame, one)
