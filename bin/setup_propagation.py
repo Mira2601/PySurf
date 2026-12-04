@@ -65,6 +65,8 @@ class SetupPropagation(SetupBase):
         elif spp_config['mode']['model'] == 'LVC':
             self.model = "LVC"
             self.basis = None
+            # LVC parameter file named in the spp input (copied to every folder)
+            self.lvc_parameter_file = spp_config['mode']['model']['parameter_file']
         else:
             self.basis = None
             self.model = None
@@ -96,7 +98,7 @@ class SetupPropagation(SetupBase):
         copy(config['prop'], foldername)
         copy(config['spp'], foldername)
         if self.model == 'LVC':
-            copy('pyrmod6.inp', foldername)
+            copy(self.lvc_parameter_file, foldername)
 
         if self.basis == 'gen':
             copy('basis_gen.ini', foldername)
