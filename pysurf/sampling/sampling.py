@@ -59,10 +59,21 @@ class Sampling(Colt):
     def from_inputfile(cls, inputfile, fillit=True):
         logger = get_logger("sampling.log", "sampling")
         # Generate the config
-        if exists_and_isfile(inputfile):
-            config = cls.generate_input(inputfile, config=inputfile)
-        else:
-            config = cls.generate_input(inputfile)
+        try:
+            if exists_and_isfile(inputfile):
+                # keys missing from the file take their defaults; only keys
+                # without a default are asked for
+                config = cls.generate_input(
+                    inputfile, config=inputfile, ask_defaults=False
+                )
+            else:
+                config = cls.generate_input(inputfile)
+        except EOFError:
+            # no terminal to answer on, e.g. inside a batch job
+            raise SystemExit(
+                f"\n{inputfile} is missing a required setting (shown in the question "
+                "above), and there is no terminal to ask for it. Add it to the file."
+            ) from None
         logger.header("SAMPLING", config)
         logger.info(f"Took information from inputfile {inputfile}")
         return cls.from_config(config, logger=logger, fillit=fillit)
