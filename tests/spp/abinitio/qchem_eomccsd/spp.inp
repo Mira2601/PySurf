@@ -1,0 +1,39 @@
+logging = info
+mode = ab-initio
+use_db = no
+
+[mode(ab-initio)]
+software = QChem
+
+[mode(ab-initio)::software(QChem)]
+exe = qchem
+nthreads = 8
+chg = 0
+mult = 1
+method = eom-ccsd
+basis = 6-31g
+input_bohr = True
+set_iter = 150
+mem_static = 4000
+mem_total = 16000
+sym_ignore = True
+symmetry = False
+couplings = nacs
+rem_file = none
+spin_flip = false
+
+[mode(ab-initio)::software(QChem)::method(eom-ccsd)]
+method = eom-ccsd
+ee_singlets = 0
+ee_triplets = 3
+cc_symmetry = false
+scf_algorithm = diis_gdm
+cc_trans_prop = 2
+eom_davidson_convergence = 9
+scf_convergence = 8
+cc_convergence = 8
+
+[mode(ab-initio)::software(QChem)::spin_flip(false)]
+spin_flip = False
+
+[use_db(no)]

@@ -1,0 +1,26 @@
+
+$molecule
+0 1 
+O   0.000000000000 0.050000000000 -0.150000000000 
+H   0.000000000000 1.580000000000 1.000000000000 
+H   0.000000000000 -1.420000000000 1.100000000000 
+$end
+
+$rem 
+calc_nac 2 
+set_iter 150 
+mem_static 4000 
+mem_total 16000 
+sym_ignore True 
+input_bohr True 
+basis 6-31g 
+spin_flip False 
+method eom-ccsd 
+ee_triplets [3] 
+cc_symmetry False 
+scf_algorithm diis_gdm 
+cc_trans_prop 2 
+eom_davidson_convergence 9 
+scf_convergence 8 
+cc_convergence 8 
+$end

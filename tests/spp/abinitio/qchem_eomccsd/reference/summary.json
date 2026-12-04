@@ -1,0 +1,10 @@
+{
+  "eq": {
+    "qchem_jobs": 5,
+    "seconds": 83.2
+  },
+  "dist": {
+    "qchem_jobs": 5,
+    "seconds": 78.7
+  }
+}

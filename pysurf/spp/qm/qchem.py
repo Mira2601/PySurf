@@ -1,4 +1,5 @@
 from collections.abc import MutableMapping
+import re
 import shutil
 import os
 import numpy as np
@@ -37,6 +38,10 @@ qchem = """
 [SCFEnergy]
 grep = Total energy in the final basis set =
 split = 8 :: float
+
+[SCFEnergyShort]
+grep = Total energy = :: 1 :: 0
+split = 3 :: float
 
 [ExcitedState]
 grep = : excitation energy (eV) = :: 1 :: 1
@@ -108,6 +113,193 @@ def get_nacs(scftxt):
         struct = line.split()[1:]
         nac.append([float(struct[0]), float(struct[1]), float(struct[2])])
     return nac
+
+
+def _read_block(lines, start, natoms):
+    """Read an 'Atom X Y Z' table whose header line is lines[start]."""
+    return np.array(
+        [[float(x) for x in lines[start + 3 + k].split()[1:4]] for k in range(natoms)]
+    )
+
+
+def _eom_label(line):
+    """' State A: eomee_ccsd/rhfref/singlets: 2/A' -> ('singlets', 2, 'A')"""
+    kind_num = line.split(":", 1)[1].strip()  # eomee_ccsd/rhfref/singlets: 2/A
+    kind, num = kind_num.split(":")
+    spin = kind.strip().split("/")[-1]
+    n, irrep = num.strip().split("/")
+    return spin, int(n), irrep
+
+
+def parse_eomccsd_nac_output(filename, natoms):
+    """Parse one EOM-CCSD calc_nac=2 Q-Chem output.
+
+    Returns a dict with
+      states:    list of (spin, number) in Q-Chem's order (singlets first,
+                 then triplets), numbers starting at 1
+      energy:    total energies (a.u.), same order
+      gradient:  full nuclear gradients (natoms, 3), same order;
+                 assembled as 2e + nuclear repulsion + 1e gradient, which
+                 reproduces the 'Full Analytical Gradient' of a force job
+      nacs:      {(stateA, stateB): d_AB} with the CI-part NAC (a.u.),
+                 stateA/stateB as (spin, number)
+    """
+    with open(filename) as fh:
+        lines = fh.read().splitlines()
+
+    # Q-Chem warns when two EOM roots collapsed onto the same state; the
+    # gradients and NACs printed afterwards are then meaningless
+    bad = [l.strip() for l in lines if "biorthogonolize_left_to_right(): states mismatch" in l]
+    if bad:
+        raise ValueError(
+            "EOM-CCSD: left/right EOM states could not be biorthogonalized "
+            f"(roots collapsed?) in {filename}: {bad[0]}"
+        )
+
+    states, energy = [], []
+    spin = None
+    grad_parts = []
+    nacs = {}
+    label_a = label_b = None
+    in_transprop = False
+
+    for i, line in enumerate(lines):
+        stripped = line.strip()
+        if stripped.startswith("Solving for EOMEE-CCSD"):
+            spin = "singlets" if "singlet" in stripped else "triplets"
+        elif stripped.startswith("EOMEE transition") and spin is not None:
+            n, irrep = stripped.split()[-1].split("/")
+            if irrep != "A":
+                raise ValueError(
+                    "EOM-CCSD parser needs cc_symmetry = false (got irrep %s)" % irrep
+                )
+            states.append((spin, int(n)))
+            energy.append(float(lines[i + 1].split()[3]))
+        elif stripped == "Start computing the transition properties":
+            in_transprop = True
+        elif not in_transprop and stripped in (
+            "2e gradient",
+            "Nuclear repulsion gradient",
+            "1e gradient",
+        ):
+            grad_parts.append((stripped, _read_block(lines, i, natoms)))
+        elif in_transprop and line.startswith(" State A:"):
+            label_a = _eom_label(line)
+        elif in_transprop and line.startswith(" State B:"):
+            label_b = _eom_label(line)
+        elif in_transprop and stripped.startswith("NAC d^x_IJ (CI part)"):
+            a = (label_a[0], label_a[1])
+            b = (label_b[0], label_b[1])
+            nacs[(a, b)] = _read_block(lines, i, natoms)
+
+    # gradients: per state the blocks come as 2e, nuclear repulsion, 1e
+    names = [name for name, _ in grad_parts]
+    expected = ["2e gradient", "Nuclear repulsion gradient", "1e gradient"] * len(states)
+    if names != expected:
+        raise ValueError(
+            "Unexpected gradient blocks in %s: found %d blocks for %d states"
+            % (filename, len(names), len(states))
+        )
+    gradient = [
+        grad_parts[3 * k][1] + grad_parts[3 * k + 1][1] + grad_parts[3 * k + 2][1]
+        for k in range(len(states))
+    ]
+    return {"states": states, "energy": energy, "gradient": gradient, "nacs": nacs}
+
+
+_ADC_STATE = re.compile(r"^Excited state\s+(\d+)\s+\((singlet|triplet),\s*([^)]+)\)")
+_ADC_PAIR = re.compile(r"Calculating gradients of states\s+(\d+)\s+and\s+(\d+)")
+
+
+def parse_adc_nac_output(filename, natoms):
+    """Parse one ADC calc_nac=2 Q-Chem output (adc_prop_es2es = true).
+
+    Same keys as parse_eomccsd_nac_output, except that gradient is a dict
+    {(spin, number): (natoms, 3)} of full gradients, plus converged: one
+    bool per state ('[converged]' in its header). Per state pair I<J the
+    job prints 'Calculating gradients of states I and J', the full gradients
+    G_I and G_J and 'NAC d^x_IJ'. Each state's gradient is taken from the
+    first pair it appears in (later pairs repeat it).
+    """
+    with open(filename) as fh:
+        lines = fh.read().splitlines()
+
+    states, energy, converged = [], [], []
+    gradient = {}
+    nacs = {}
+    pair = None
+    spin_of = {}
+    wait_energy = False
+
+    for i, line in enumerate(lines):
+        stripped = line.strip()
+        match = _ADC_STATE.match(stripped)
+        if match:
+            n, spin, irrep = int(match.group(1)), match.group(2) + "s", match.group(3)
+            if n in spin_of:  # block printed again: keep the first one
+                wait_energy = False
+                continue
+            if irrep.strip() != "A":
+                raise ValueError(
+                    "ADC parser needs sym_ignore = true (got irrep %s)" % irrep
+                )
+            spin_of[n] = spin
+            states.append((spin, n))
+            converged.append("[converged]" in stripped)
+            wait_energy = True
+        elif wait_energy and stripped.startswith("Total energy:"):
+            energy.append(float(stripped.split()[-2]))
+            wait_energy = False
+        elif _ADC_PAIR.search(stripped):
+            a, b = map(int, _ADC_PAIR.search(stripped).groups())
+            pair = ((spin_of[a], a), (spin_of[b], b))
+        elif pair is not None and stripped in ("G_I, a.u.", "G_J, a.u."):
+            label = pair[0] if stripped == "G_I, a.u." else pair[1]
+            if label not in gradient:
+                gradient[label] = _read_block(lines, i, natoms)
+        elif pair is not None and stripped.startswith("NAC d^x_IJ, a.u."):
+            nacs[pair] = _read_block(lines, i, natoms)
+            pair = None
+
+    if len(energy) != len(states):
+        raise ValueError("ADC: missing total energies in %s" % filename)
+    if [n for _, n in states] != list(range(1, len(states) + 1)):
+        raise ValueError("ADC: unexpected state numbering in %s" % filename)
+    return {
+        "states": states,
+        "energy": energy,
+        "gradient": gradient,
+        "nacs": nacs,
+        "converged": converged,
+    }
+
+
+def _rem_count(value):
+    """'[3]' / '3' / [3] / 3 / False / None -> int"""
+    if value is None or value is False:
+        return 0
+    if isinstance(value, (list, tuple)):
+        return int(value[0]) if value else 0
+    value = str(value).strip().strip("[]").strip()
+    if value.lower() in ("", "false", "none", "0"):
+        return 0
+    return int(value.split(",")[0])
+
+
+def read_rem_file(filename):
+    """Read user $rem keywords: one 'keyword value' per line; '$rem'/'$end'
+    lines, blank lines and comments (! or #) are ignored."""
+    rem = {}
+    with open(filename) as fh:
+        for line in fh:
+            line = line.split("!")[0].split("#")[0].strip()
+            if not line or line.lower() in ("$rem", "$end"):
+                continue
+            parts = line.replace("=", " ").split(None, 1)
+            if len(parts) != 2:
+                raise ValueError(f"Cannot read $rem line in {filename}: '{line}'")
+            rem[parts[0].lower()] = parts[1].strip()
+    return rem
 
 
 def sf_nstates(kwargs):
@@ -361,6 +553,9 @@ class QChem(AbinitioBase):
     sym_ignore = true :: bool :: [true]
     symmetry = false :: bool :: [false]
     couplings = nacs :: str :: nacs, wf_overlap
+    # optional file with your own $rem keywords (EOM-CCSD and ADC only for now);
+    # if given, it replaces the method settings below
+    rem_file = none :: str
     spin_flip = :: str
     [method(tddft)]
     scf_convergence = 7 :: int
@@ -373,13 +568,31 @@ class QChem(AbinitioBase):
     thresh_diis_switch  = 4 :: int
     [method(eom-ccsd)]
     method = eom-ccsd :: str
-    ee_triplets = 5 :: ilist
+    # number of EOM-CCSD singlet / triplet states Q-Chem solves for; must be
+    # >= nstates. Extra roots are buffer states that help the Davidson solver
+    # find the lowest ones; only the lowest nstates go to the dynamics.
+    # (one kind at a time for now)
+    ee_singlets = 0 :: int
+    ee_triplets = 0 :: int
     cc_symmetry = false :: bool
     scf_algorithm  = diis_gdm :: str :: diis, diis_gdm, rca_diis
     cc_trans_prop = 2 :: int
     eom_davidson_convergence = 9 :: int
     scf_convergence = 8 :: int
     cc_convergence = 8 :: int
+    [method(adc)]
+    # ADC variant, e.g. adc(2), adc(2)-x, adc(3)
+    method = adc(2) :: str
+    # number of ADC singlet / triplet states Q-Chem solves for; must be
+    # >= nstates (extra roots are buffer states, as for EOM-CCSD).
+    # Q-Chem computes NACs for all pairs of these roots, so keep buffers few.
+    ee_singlets = 0 :: int
+    ee_triplets = 0 :: int
+    scf_convergence = 8 :: int
+    # Davidson limits (Q-Chem defaults 60 / 5 x roots): near-degenerate roots
+    # along a trajectory can need more iterations to converge
+    adc_davidson_maxiter = 150 :: int
+    adc_davidson_maxsubspace = 40 :: int
     [spin_flip(true)]
     spin_flip = true :: bool :: [true]
     cis_s2_thresh = 120 :: int
@@ -416,10 +629,6 @@ class QChem(AbinitioBase):
 
     sf_fosc_excited_state_settings = {
         "sts_mom": True,
-    }
-
-    eomccsd_grad_settings = {
-        "cc_state_to_opt": [1, 3],
     }
 
     nonadiabatic_coupligs_settings = {
@@ -485,6 +694,11 @@ class QChem(AbinitioBase):
         self.ncall = 0
         if self.couplings == "wf_overlap":
             self.wf_overlap_settings["wf_overlap_nsurf"] = nstates - 1
+        rem_file = config["rem_file"]
+        self.rem_file = None if str(rem_file).lower() in ("none", "") else rem_file
+        self._method_name = str(getattr(self.method, "value", self.method))
+        if self._method_name in self._nacjob_methods:
+            self._setup_nacjob()
 
     def _update_settings(self, config):
         self.settings = {key: config[key] for key in self.settings}
@@ -538,15 +752,179 @@ class QChem(AbinitioBase):
                 raise SystemExit("this is a bug")
                 self._do_energy(request)
             return request
-        elif self.method == "eom-ccsd":
-            if "gradient" in request:
-                self._do_eomccsd_gradient(request)
-            if "energy" in request:
-                self._do_eomccsd_energy(request)
-            if "nacs" in request:
-                self._do_eomccsd_nacs(request)
-            return request
+        elif self._method_name in self._nacjob_methods:
+            return self._get_nacjob(request)
         raise ValueError("Do not know Method!!")
+
+    # ------------------------------------------------------------------
+    # EOM-CCSD and ADC: one calc_nac=2 job per geometry gives energies,
+    # gradients of all states and all NACs; later requests at the same
+    # geometry are answered from that job.
+    # ------------------------------------------------------------------
+    # config method -> (label for messages, output parser)
+    _nacjob_methods = {
+        "eom-ccsd": ("EOM-CCSD", parse_eomccsd_nac_output),
+        "adc": ("ADC", parse_adc_nac_output),
+    }
+    # keywords PySurf sets itself for the calc_nac=2 job
+    _nacjob_controlled = ("jobtype", "calc_nac", "input_bohr", "cc_state_to_opt")
+
+    def _setup_nacjob(self):
+        label, self._nacjob_parser = self._nacjob_methods[self._method_name]
+        self._nacjob_label = label
+        if self.rem_file is not None:
+            rem = read_rem_file(self.rem_file)
+        else:
+            rem = {key: value for key, value in self.settings.items()}
+        n_singlets = _rem_count(rem.pop("ee_singlets", 0))
+        n_triplets = _rem_count(rem.pop("ee_triplets", 0))
+        for key in self._nacjob_controlled:
+            rem.pop(key, None)
+        if n_singlets + n_triplets < self.nstates:
+            raise SystemExit(
+                f"{label}: ee_singlets ({n_singlets}) + ee_triplets ({n_triplets})"
+                f" must be at least the number of states ({self.nstates})"
+            )
+        if n_singlets and n_triplets:
+            raise SystemExit(
+                f"{label}: singlets and triplets together are not supported yet;"
+                " set one of ee_singlets / ee_triplets to 0"
+            )
+        if self._method_name == "eom-ccsd":
+            if str(rem.get("cc_symmetry", "false")).lower() not in ("false", "0"):
+                raise SystemExit("EOM-CCSD: cc_symmetry must be false")
+            fmt = "[{}]"
+            rem.setdefault("method", "eom-ccsd")
+        else:
+            # ADC NACs need the excited-to-excited state properties and
+            # all electrons correlated
+            if str(rem.get("n_frozen_core", "0")).strip() != "0":
+                raise SystemExit("ADC: n_frozen_core must be 0 for NACs")
+            if str(rem.get("sym_ignore", "true")).lower() not in ("true", "1"):
+                raise SystemExit("ADC: sym_ignore must be true")
+            rem["n_frozen_core"] = 0
+            rem["adc_prop_es2es"] = "true"
+            rem["sym_ignore"] = "true"
+            fmt = "{}"
+            rem.setdefault("method", "adc(2)")
+        if n_singlets:
+            rem["ee_singlets"] = fmt.format(n_singlets)
+        if n_triplets:
+            rem["ee_triplets"] = fmt.format(n_triplets)
+        rem["jobtype"] = "sp"
+        rem["input_bohr"] = "true"
+        rem["calc_nac"] = 2
+        self._nacjob_rem = rem
+        # PySurf state index: singlets first, then triplets (Q-Chem's order)
+        # Q-Chem returns all roots; PySurf keeps the lowest nstates, the rest
+        # are buffer roots (energy-ordered, since only one spin kind is allowed)
+        self._nacjob_states = [("singlets", k + 1) for k in range(n_singlets)] + [
+            ("triplets", k + 1) for k in range(n_triplets)
+        ]
+        self._nacjob_nbuffer = len(self._nacjob_states) - self.nstates
+        if self._nacjob_nbuffer:
+            print(
+                f"{label}: solving for {len(self._nacjob_states)} states, using the "
+                f"lowest {self.nstates} ({self._nacjob_nbuffer} buffer state(s))"
+            )
+        self._nacjob_cache = None
+
+    def _run_nacjob(self, crd):
+        label = self._nacjob_label
+        self._write_input(self.filename, self._nacjob_rem.items())
+        output = self.submit(self.filename)
+        res = self._nacjob_parser(output, self.molecule.natoms)
+        if res["states"] != self._nacjob_states:
+            raise SystemExit(
+                f"{label}: expected states {self._nacjob_states}, "
+                f"Q-Chem output has {res['states']}"
+            )
+        n = self.nstates
+        used = self._nacjob_states[:n]
+        if "converged" in res:  # ADC flags every root
+            bad = [i + 1 for i, ok in enumerate(res["converged"]) if not ok]
+            if any(i <= n for i in bad):
+                raise SystemExit(f"{label}: state(s) {bad} not converged")
+            if bad:
+                print(f"{label}: buffer state(s) {bad} not converged (not used)")
+        if isinstance(res["gradient"], dict):  # ADC: keyed by state label
+            missing = [s for s in used if s not in res["gradient"]]
+            if missing:
+                raise SystemExit(f"{label}: gradients missing for states {missing}")
+            gradient = [res["gradient"][s] for s in used]
+        else:
+            gradient = res["gradient"][:n]
+        index = {state: i for i, state in enumerate(used)}
+        nacs = {}
+        for (a, b), d in res["nacs"].items():
+            if a not in index or b not in index:  # pair involving a buffer root
+                continue
+            i, j = index[a], index[b]
+            nacs[(i, j)] = d
+            nacs[(j, i)] = -d
+        if self.nstates > 1 and len(nacs) != self.nstates * (self.nstates - 1):
+            raise SystemExit(f"{label}: NACs missing in the Q-Chem output")
+        if self._nacjob_cache is not None and self.nstates > 1:
+            nacs = self._align_nac_phases(nacs, self._nacjob_cache["nacs"])
+        self._nacjob_cache = {
+            "crd": np.array(crd, dtype=float, copy=True),
+            "energy": list(res["energy"][:n]),
+            "gradient": gradient,
+            # buffer roots, kept to watch them approach the top used state
+            "energy_buffer": list(res["energy"][n:]),
+            "nacs": nacs,
+        }
+
+    def _align_nac_phases(self, nacs, nacs_prev):
+        """Make the arbitrary state phases consistent with the previous step.
+
+        Q-Chem fixes the sign of each EOM/ADC state independently at every
+        geometry, so d_ij can flip sign between MD steps. We choose one sign
+        s_i = +-1 per state (s_0 = +1) such that s_i s_j d_ij overlaps best
+        with the previous step's d_ij, summed over all pairs, and apply it.
+        Per-state signs keep all pairs mutually consistent.
+        """
+        n = self.nstates
+        overlap = {}
+        for i in range(n):
+            for j in range(i + 1, n):
+                a, b = nacs[(i, j)].ravel(), nacs_prev[(i, j)].ravel()
+                norm = np.linalg.norm(a) * np.linalg.norm(b)
+                overlap[(i, j)] = float(a @ b) / norm if norm > 0 else 0.0
+        best, best_score = None, None
+        for bits in range(2 ** (n - 1)):
+            signs = [1] + [-1 if (bits >> k) & 1 else 1 for k in range(n - 1)]
+            score = sum(signs[i] * signs[j] * ov for (i, j), ov in overlap.items())
+            if best_score is None or score > best_score:
+                best, best_score = signs, score
+        if any(s < 0 for s in best):
+            flipped = [i for i, s in enumerate(best) if s < 0]
+            print(
+                f"{self._nacjob_label}: NAC phase alignment flipped state(s) {flipped}"
+            )
+        self.nac_phase_signs = best
+        return {(i, j): best[i] * best[j] * d for (i, j), d in nacs.items()}
+
+    def _get_nacjob(self, request):
+        crd = np.asarray(request.crd, dtype=float)
+        cache = self._nacjob_cache
+        if cache is None or cache["crd"].shape != crd.shape or not np.array_equal(
+            cache["crd"], crd
+        ):
+            self._run_nacjob(crd)
+            cache = self._nacjob_cache
+        if "energy" in request:
+            request.set("energy", list(cache["energy"]))
+        if "gradient" in request:
+            request.set(
+                "gradient",
+                {state: cache["gradient"][state].copy() for state in request.states},
+            )
+        if "nacs" in request:
+            request.set(
+                "nacs", {key: value.copy() for key, value in cache["nacs"].items()}
+            )
+        return request
 
     def get_spinflip(self, request):
         # basic scheme:
@@ -595,12 +973,6 @@ class QChem(AbinitioBase):
             gradient[state] = self._do_sf_ex_gradient(request, self.index[state] + 1)
         request.set("gradient", gradient)
 
-    def _do_eomccsd_gradient(self, request):
-        gradient = {}
-        for state in request.states:
-            gradient[state] = self._do_ex_eomccsd_gradient(request, state + 1)
-        request.set("gradient", gradient)
-
     def ov_matrix(self):
         ov_states = self.nstates - 1
         save = open("save", "r+")
@@ -622,19 +994,6 @@ class QChem(AbinitioBase):
                 w = file.read()
         file.close()
         return w
-
-    def _do_eomccsd_energy(self, request):
-        settings = UpdatableDict(self.settings)
-        settings["jobtype"] = "sp"
-        settings["ee_triplets"] = [self.nstates]
-        self._write_input(self.filename, settings.items())
-        output = self.submit(self.filename)
-        out = self.reader(output, ["EOMEE"])
-        if not isinstance(out["EOMEE"], list):
-            outst = [out["EOMEE"]]
-        else:
-            outst = [en[0] for en in out["EOMEE"]]
-        request.set("energy", outst)
 
     def _do_sf_energy(self, request):
         settings = UpdatableDict(self.settings, self.excited_state_settings)
@@ -748,7 +1107,7 @@ class QChem(AbinitioBase):
                     outst = [out["ExcitedState"]]
                 else:
                     outst = [en[0] for en in out["ExcitedState"]]
-                request.set("energy", [out["SCFEnergy"][0]] + outst)
+                request.set("energy", [self._scf_energy(output, out)] + outst)
                 if "fosc" in request:
                     if not isinstance(out["fosc"], list):
                         outfosc = [0.0] + out["fosc"]
@@ -828,6 +1187,16 @@ class QChem(AbinitioBase):
             wf_ov = self.ov_matrix()
             request.set("wf_overlap", wf_ov)
 
+    def _scf_energy(self, output, out):
+        """Ground-state energy; newer Q-Chem builds print only
+        'Total energy = ...' instead of '... in the final basis set ='."""
+        if out["SCFEnergy"] is not None:
+            return out["SCFEnergy"][0]
+        short = self.reader(output, ["SCFEnergyShort"])["SCFEnergyShort"]
+        if short is None:
+            raise SystemExit(f"Q-Chem: no ground-state energy found in {output}")
+        return short[0] if isinstance(short, (list, tuple)) else short
+
     def _do_gs_gradient(self, request):
         settings = UpdatableDict(self.settings)
         settings["jobtype"] = "force"
@@ -873,16 +1242,6 @@ class QChem(AbinitioBase):
         output = self.submit_save(self.filename, "pysurf.gradient")
         out = self.reader(output, ["CisGradient"], {"natoms": self.molecule.natoms})
         return out["CisGradient"]
-
-    def _do_ex_eomccsd_gradient(self, request, state):
-        settings = UpdatableDict(self.settings, self.eomccsd_grad_settings)
-        settings["jobtype"] = "force"
-        settings["ee_triplets"] = [self.nstates]
-        settings["cc_state_to_opt"] = [1, state]
-        self._write_input(self.filename, settings.items())
-        output = self.submit(self.filename)
-        out = self.reader(output, ["EOMGradient"], {"natoms": self.molecule.natoms})
-        return out["EOMGradient"]
 
     def _do_nacs(self, request):
         settings = UpdatableDict(
@@ -977,38 +1336,6 @@ class QChem(AbinitioBase):
         elif self.nstates == 2:
             nacs.update({(sf_range[0][0], sf_range[0][1]): np.array(nac_sfex[0])})
             nacs.update({(sf_range[0][1], sf_range[0][0]): -np.array(nac_sfex[0])})
-            request.set("nacs", nacs)
-        else:
-            raise SystemExit("The number of states must be higher than 1")
-
-    def _do_eomccsd_nacs(self, request):
-        settings = UpdatableDict(self.settings)
-        settings["ee_triplets"] = [self.nstates]
-        settings["calc_nac"] = 2
-        self._write_input(self.filename, settings.items())
-        output = self.submit(self.filename)
-        out = self.reader(
-            output, ["NACouplingEOMCCSD"], {"natoms": self.molecule.natoms}
-        )
-        if not isinstance(out["NACouplingEOMCCSD"][0][0], list):
-            nac = [out["NACouplingEOMCCSD"]]
-        else:
-            nac = out["NACouplingEOMCCSD"]
-        eom_range = []
-        for i in range(self.nstates):
-            for j in range(self.nstates):
-                if i < j:
-                    eom_range.append([i, j])
-        nacs = {}
-        leng = int(self.nstates * (self.nstates - 1) / 2)
-        if self.nstates > 2:
-            for i in range(leng):
-                nacs.update({(eom_range[i][0], eom_range[i][1]): np.array(nac[i])})
-                nacs.update({(eom_range[i][1], eom_range[i][0]): -np.array(nac[i])})
-            request.set("nacs", nacs)
-        elif self.nstates == 2:
-            nacs.update({(eom_range[0][0], eom_range[0][1]): np.array(nac[0])})
-            nacs.update({(eom_range[0][1], eom_range[0][0]): -np.array(nac[0])})
             request.set("nacs", nacs)
         else:
             raise SystemExit("The number of states must be higher than 1")
