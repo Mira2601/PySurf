@@ -597,7 +597,8 @@ class QChem(AbinitioBase):
     # The $rem actually used, and where each value comes from, is printed at the
     # start of the run.
     rem_file = none :: str
-    spin_flip = :: str
+    # spin-flip TDDFT (needs mult = 3)
+    spin_flip = false :: str
     [method(tddft)]
     scf_convergence = 7 :: int
     cis_convergence = 6 :: int
@@ -823,7 +824,7 @@ class QChem(AbinitioBase):
             key = key.lower()
             if key in self._not_rem or key in self._nacjob_controlled:
                 continue
-            rem[key], source[key] = value, "spp.inp"
+            rem[key], source[key] = value, "spp.inp/default"
         self._extra_sections = []
         if self.rem_file is not None:
             user_rem, self._extra_sections = read_qchem_file(self.rem_file)

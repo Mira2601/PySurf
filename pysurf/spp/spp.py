@@ -67,6 +67,24 @@ class SurfacePointProvider(Colt):
     to perform calculations of a given system at a specific coordinate.
     """
 
+    @classmethod
+    def from_questions(cls, *args, config=None, ask_defaults=None, **kwargs):
+        """As Colt.from_questions, but with an input file, settings missing
+        from it take their defaults instead of being asked for; only settings
+        without a default are asked. Without a terminal (batch jobs) a missing
+        setting stops the run with a clear message."""
+        if ask_defaults is None:
+            ask_defaults = config is None
+        try:
+            return super().from_questions(
+                *args, config=config, ask_defaults=ask_defaults, **kwargs
+            )
+        except EOFError:
+            raise SystemExit(
+                f"\n{config} is missing a required setting (shown in the question "
+                "above), and there is no terminal to ask for it. Add it to the file."
+            ) from None
+
     # Main Questions for SPP
     _user_input = """
         logging = debug :: str ::

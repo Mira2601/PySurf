@@ -134,7 +134,7 @@ def test_adc_frozen_core_rejected_with_source():
 
 
 def test_singlets_and_triplets_message_names_sources():
-    with pytest.raises(SystemExit, match="ee_singlets = 3 \\(from spp.inp\\).*"
+    with pytest.raises(SystemExit, match="ee_singlets = 3 \\(from spp.inp/default\\).*"
                                          "ee_triplets = 2 \\(from my_rem.txt\\)"):
         written_input("$rem\nee_triplets 2\n$end\n")
 
@@ -142,6 +142,39 @@ def test_singlets_and_triplets_message_names_sources():
 def test_too_few_roots():
     with pytest.raises(SystemExit, match="must be at least the number of states"):
         written_input("$rem\nee_singlets 1\n$end\n")
+
+
+MINIMAL_SPP_INP = """
+mode = ab-initio
+
+[mode(ab-initio)]
+software = QChem
+
+[mode(ab-initio)::software(QChem)]
+method = adc
+
+[mode(ab-initio)::software(QChem)::method(adc)]
+ee_singlets = 3
+"""
+
+
+def test_minimal_spp_inp_needs_no_questions(tmp_path, monkeypatch):
+    """Settings missing from spp.inp take their defaults (as in a batch job,
+    where nothing can be asked)."""
+    from pysurf.spp import SurfacePointProvider
+
+    def no_questions(*args):
+        raise AssertionError("PySurf asked a question")
+
+    monkeypatch.setattr("builtins.input", no_questions)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("QCSCRATCH", str(tmp_path))
+    (tmp_path / "spp.inp").write_text(MINIMAL_SPP_INP)
+    spp = SurfacePointProvider.from_questions(
+        ["energy", "gradient", "nacs"], 2, NATOMS, atomids=ATOMIDS, config="spp.inp"
+    )
+    rem = spp._interface._nacjob_rem
+    assert rem["method"] == "adc(2)" and rem["ee_singlets"] == "3"
 
 
 if __name__ == "__main__":
