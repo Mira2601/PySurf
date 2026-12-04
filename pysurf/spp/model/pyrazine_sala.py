@@ -14,8 +14,8 @@ class PyrazineSala(Model):
     added to the models, but is not coupled. The number of modes varies with the number of states.
     """
 
-    _questions = """
-    n_states = 3 :: int :: [3, 4, 5]
+    _user_input = """
+    n_states = 3 :: int :: 3, 4, 5
     """
 
     q_list = [
@@ -133,7 +133,7 @@ class PyrazineSala(Model):
         "v20b": {1: 0.005, 2: 0.003, 3: 0.004, 4: 0.003},
     }
 
-    implemented = ["energy", "gradient", "fosc"]
+    implemented = ["energy", "gradient", "fosc", "nacs"]
 
     @classmethod
     def from_config(cls, config):
@@ -194,7 +194,37 @@ class PyrazineSala(Model):
         if "gradient" in request.keys():
             grad = self.adiab_grad(crd)
             request.set("gradient", grad)
+        if "nacs" in request.keys():
+            request.set("nacs", self.adiab_nacs(crd))
         return request
+
+    def diab_grad(self, crd):
+        """Derivative of the diabatic matrix w.r.t. each mode, shape
+        (nmodes, nstates, nstates). The matrix is at most quadratic in crd,
+        so the central difference is exact."""
+        dq = 0.01
+        grad = np.empty((len(self.q), self.nstates, self.nstates))
+        for i in range(len(self.q)):
+            crd1 = np.array(crd, dtype=float)
+            crd2 = np.array(crd, dtype=float)
+            crd1[i] += dq
+            crd2[i] -= dq
+            grad[i] = (self.diab_en(crd1) - self.diab_en(crd2)) / (2.0 * dq)
+        return grad
+
+    def adiab_nacs(self, crd):
+        """Adiabatic non-adiabatic couplings d_ij = <i|dH/dQ|j> / (E_j - E_i),
+        returned as {(i, j): array(nmodes)} for i != j (same convention as
+        the LVC model)."""
+        energy, T = np.linalg.eigh(self.diab_en(crd))
+        dH = self.diab_grad(crd)
+        nacs = {}
+        for i in range(self.nstates):
+            for j in range(self.nstates):
+                if i != j:
+                    coupling = np.einsum("k,mkl,l->m", T[:, i], dH, T[:, j])
+                    nacs[(i, j)] = coupling / (energy[j] - energy[i])
+        return nacs
 
     def adiab_en(self, crd):
         """adiab_en returns a one dimensional vector with the adiabatic energies at
