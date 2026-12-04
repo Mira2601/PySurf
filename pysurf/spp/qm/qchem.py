@@ -286,20 +286,58 @@ def _rem_count(value):
     return int(value.split(",")[0])
 
 
-def read_rem_file(filename):
-    """Read user $rem keywords: one 'keyword value' per line; '$rem'/'$end'
-    lines, blank lines and comments (! or #) are ignored."""
-    rem = {}
+# sections PySurf writes itself; they must not come from the user's file
+_PYSURF_SECTIONS = ("molecule",)
+
+
+def read_qchem_file(filename):
+    """Read the user's Q-Chem settings file.
+
+    Returns (rem, sections):
+      rem       {keyword: value} from the $rem block (keywords in lower case);
+                'keyword value' lines outside any block also count as $rem,
+                so a plain list of keywords works too
+      sections  other blocks ($basis, $solvent, $ecp, ...) as text, written
+                unchanged into every Q-Chem input
+    Comments (! or #) and blank lines in $rem are ignored.
+    """
+    rem, sections = {}, []
+    block, lines = None, []
     with open(filename) as fh:
-        for line in fh:
-            line = line.split("!")[0].split("#")[0].strip()
-            if not line or line.lower() in ("$rem", "$end"):
+        for lineno, raw in enumerate(fh, 1):
+            stripped = raw.strip()
+            low = stripped.lower()
+            if block is None and low.startswith("$") and low != "$end":
+                block, lines = low[1:].split()[0], [raw.rstrip("\n")]
+                if block in _PYSURF_SECTIONS:
+                    raise SystemExit(
+                        f"{filename}, line {lineno}: ${block} is written by PySurf; "
+                        "remove it from your file"
+                    )
+                continue
+            if low == "$end":
+                if block not in (None, "rem"):
+                    sections.append("\n".join(lines + ["$end"]))
+                block = None
+                continue
+            if block not in (None, "rem"):
+                lines.append(raw.rstrip("\n"))
+                continue
+            line = stripped.split("!")[0].split("#")[0].strip()
+            if not line:
                 continue
             parts = line.replace("=", " ").split(None, 1)
             if len(parts) != 2:
-                raise ValueError(f"Cannot read $rem line in {filename}: '{line}'")
+                raise SystemExit(f"{filename}, line {lineno}: cannot read '{line}'")
             rem[parts[0].lower()] = parts[1].strip()
-    return rem
+    if block not in (None, "rem"):
+        raise SystemExit(f"{filename}: ${block} has no $end")
+    return rem, sections
+
+
+def read_rem_file(filename):
+    """$rem keywords of the user's Q-Chem settings file (see read_qchem_file)."""
+    return read_qchem_file(filename)[0]
 
 
 def sf_nstates(kwargs):
@@ -553,8 +591,11 @@ class QChem(AbinitioBase):
     sym_ignore = true :: bool :: [true]
     symmetry = false :: bool :: [false]
     couplings = nacs :: str :: nacs, wf_overlap
-    # optional file with your own $rem keywords (EOM-CCSD and ADC only for now);
-    # if given, it replaces the method settings below
+    # optional file with your own Q-Chem settings (EOM-CCSD and ADC only for now):
+    # a $rem block whose keywords override or add to the settings here, plus any
+    # other sections ($basis, $solvent, ...) to include in every Q-Chem input.
+    # The $rem actually used, and where each value comes from, is printed at the
+    # start of the run.
     rem_file = none :: str
     spin_flip = :: str
     [method(tddft)]
@@ -696,6 +737,8 @@ class QChem(AbinitioBase):
             self.wf_overlap_settings["wf_overlap_nsurf"] = nstates - 1
         rem_file = config["rem_file"]
         self.rem_file = None if str(rem_file).lower() in ("none", "") else rem_file
+        # extra sections ($basis, $solvent, ...) from rem_file, see _setup_nacjob
+        self._extra_sections = []
         self._method_name = str(getattr(self.method, "value", self.method))
         if self._method_name in self._nacjob_methods:
             self._setup_nacjob()
@@ -769,51 +812,92 @@ class QChem(AbinitioBase):
     # keywords PySurf sets itself for the calc_nac=2 job
     _nacjob_controlled = ("jobtype", "calc_nac", "input_bohr", "cc_state_to_opt")
 
+    # PySurf settings left out of the calc_nac job: spin_flip is PySurf's
+    # spin-flip TDDFT switch (not supported here; Q-Chem's default is false)
+    _not_rem = ("spin_flip",)
+
+    def _merge_nacjob_rem(self, label):
+        """$rem = defaults (spp.inp) <- user's rem_file; returns (rem, source)."""
+        rem, source = {}, {}
+        for key, value in self.settings.items():
+            key = key.lower()
+            if key in self._not_rem or key in self._nacjob_controlled:
+                continue
+            rem[key], source[key] = value, "spp.inp"
+        self._extra_sections = []
+        if self.rem_file is not None:
+            user_rem, self._extra_sections = read_qchem_file(self.rem_file)
+            reserved = [key for key in user_rem if key in self._nacjob_controlled]
+            if reserved:
+                raise SystemExit(
+                    f"{label}: {', '.join(reserved)} in {self.rem_file} is set by "
+                    "PySurf for every step; remove it from the file"
+                )
+            for key, value in user_rem.items():
+                rem[key], source[key] = value, self.rem_file
+        return rem, source
+
+    def _print_nacjob_rem(self, label, rem, source):
+        width = max(len(key) for key in rem)
+        vwidth = max(len(str(value)) for value in rem.values())
+        print(f"{label}: Q-Chem $rem used at every step [where each value comes from]")
+        for key, value in rem.items():
+            print(f"    {key:{width}s}  {str(value):{vwidth}s}  [{source[key]}]")
+        for section in self._extra_sections:
+            print(f"    + {section.splitlines()[0].strip()} section from {self.rem_file}")
+
     def _setup_nacjob(self):
         label, self._nacjob_parser = self._nacjob_methods[self._method_name]
         self._nacjob_label = label
-        if self.rem_file is not None:
-            rem = read_rem_file(self.rem_file)
-        else:
-            rem = {key: value for key, value in self.settings.items()}
+        rem, source = self._merge_nacjob_rem(label)
+
+        def origin(key):
+            return f" (from {source[key]})" if key in source else ""
+
         n_singlets = _rem_count(rem.pop("ee_singlets", 0))
         n_triplets = _rem_count(rem.pop("ee_triplets", 0))
-        for key in self._nacjob_controlled:
-            rem.pop(key, None)
         if n_singlets + n_triplets < self.nstates:
             raise SystemExit(
-                f"{label}: ee_singlets ({n_singlets}) + ee_triplets ({n_triplets})"
-                f" must be at least the number of states ({self.nstates})"
+                f"{label}: ee_singlets ({n_singlets}{origin('ee_singlets')}) + "
+                f"ee_triplets ({n_triplets}{origin('ee_triplets')}) must be at least "
+                f"the number of states ({self.nstates})"
             )
         if n_singlets and n_triplets:
             raise SystemExit(
-                f"{label}: singlets and triplets together are not supported yet;"
-                " set one of ee_singlets / ee_triplets to 0"
+                f"{label}: singlets and triplets together are not supported yet: "
+                f"ee_singlets = {n_singlets}{origin('ee_singlets')}, "
+                f"ee_triplets = {n_triplets}{origin('ee_triplets')}; set one of them to 0"
             )
         if self._method_name == "eom-ccsd":
             if str(rem.get("cc_symmetry", "false")).lower() not in ("false", "0"):
-                raise SystemExit("EOM-CCSD: cc_symmetry must be false")
+                raise SystemExit(
+                    f"EOM-CCSD: cc_symmetry must be false for NACs{origin('cc_symmetry')}"
+                )
             fmt = "[{}]"
+            required = {}
             rem.setdefault("method", "eom-ccsd")
         else:
             # ADC NACs need the excited-to-excited state properties and
             # all electrons correlated
             if str(rem.get("n_frozen_core", "0")).strip() != "0":
-                raise SystemExit("ADC: n_frozen_core must be 0 for NACs")
+                raise SystemExit(
+                    f"ADC: n_frozen_core must be 0 for NACs{origin('n_frozen_core')}"
+                )
             if str(rem.get("sym_ignore", "true")).lower() not in ("true", "1"):
-                raise SystemExit("ADC: sym_ignore must be true")
-            rem["n_frozen_core"] = 0
-            rem["adc_prop_es2es"] = "true"
-            rem["sym_ignore"] = "true"
+                raise SystemExit(f"ADC: sym_ignore must be true{origin('sym_ignore')}")
             fmt = "{}"
+            required = {"n_frozen_core": 0, "adc_prop_es2es": "true", "sym_ignore": "true"}
             rem.setdefault("method", "adc(2)")
+        source.setdefault("method", "default")
         if n_singlets:
             rem["ee_singlets"] = fmt.format(n_singlets)
         if n_triplets:
             rem["ee_triplets"] = fmt.format(n_triplets)
-        rem["jobtype"] = "sp"
-        rem["input_bohr"] = "true"
-        rem["calc_nac"] = 2
+        required.update({"jobtype": "sp", "input_bohr": "true", "calc_nac": 2})
+        for key, value in required.items():
+            rem[key] = value
+            source[key] = "set by PySurf"
+        self._print_nacjob_rem(label, rem, source)
         self._nacjob_rem = rem
         # PySurf state index: singlets first, then triplets (Q-Chem's order)
         # Q-Chem returns all roots; PySurf keeps the lowest nstates, the rest
@@ -1351,6 +1435,8 @@ class QChem(AbinitioBase):
                     remsection=remsection,
                 )
             )
+            for section in getattr(self, "_extra_sections", ()):
+                f.write("\n" + section + "\n")
             if self.basis == "gen":
                 basis_set = self.basis_gen()
                 f.write(self.bs.render(basis_set=basis_set))
