@@ -177,5 +177,40 @@ def test_minimal_spp_inp_needs_no_questions(tmp_path, monkeypatch):
     assert rem["method"] == "adc(2)" and rem["ee_singlets"] == "3"
 
 
+def build_from(spp_text, tmp_path, monkeypatch, nstates=2):
+    from pysurf.spp import SurfacePointProvider
+
+    monkeypatch.setattr("builtins.input", lambda *a: pytest.fail("PySurf asked a question"))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("QCSCRATCH", str(tmp_path))
+    (tmp_path / "spp.inp").write_text(spp_text)
+    return SurfacePointProvider.from_questions(
+        ["energy", "gradient", "nacs"], nstates, NATOMS, atomids=ATOMIDS, config="spp.inp"
+    )._interface
+
+
+@pytest.mark.parametrize("variant", ["adc(2)", "adc(2)-x", "adc(3)"])
+def test_method_given_directly(variant, tmp_path, monkeypatch):
+    """method = adc(3) in one line, no second 'method' needed."""
+    text = f"""
+mode = ab-initio
+[mode(ab-initio)]
+software = QChem
+[mode(ab-initio)::software(QChem)]
+method = {variant}
+[mode(ab-initio)::software(QChem)::method({variant})]
+ee_singlets = 3
+"""
+    qc = build_from(text, tmp_path, monkeypatch)
+    assert qc._nacjob_rem["method"] == variant
+    assert qc._nacjob_rem["adc_davidson_maxiter"] == 150   # ADC defaults apply
+
+
+def test_older_two_line_adc_method_still_works(tmp_path, monkeypatch):
+    text = MINIMAL_SPP_INP.replace("ee_singlets = 3", "method = adc(3)\nee_singlets = 3")
+    qc = build_from(text, tmp_path, monkeypatch)
+    assert qc._nacjob_rem["method"] == "adc(3)"
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

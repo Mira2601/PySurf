@@ -569,6 +569,24 @@ class UpdatableDict(MutableMapping):
         return length
 
 
+# ADC variants that can be given directly as method, e.g. method = adc(3)
+ADC_VARIANTS = ("adc(2)", "adc(2)-x", "adc(3)")
+
+# settings of every ADC method block
+_ADC_SETTINGS = """
+    # number of ADC singlet / triplet states Q-Chem solves for; must be
+    # >= nstates (extra roots are buffer states, as for EOM-CCSD).
+    # Q-Chem computes NACs for all pairs of these roots, so keep buffers few.
+    ee_singlets = 0 :: int
+    ee_triplets = 0 :: int
+    scf_convergence = 8 :: int
+    # Davidson limits (Q-Chem defaults 60 / 5 x roots): near-degenerate roots
+    # along a trajectory can need more iterations to converge
+    adc_davidson_maxiter = 150 :: int
+    adc_davidson_maxsubspace = 40 :: int
+"""
+
+
 class QChem(AbinitioBase):
 
     #    remsection = :: literal
@@ -582,6 +600,7 @@ class QChem(AbinitioBase):
     chg = 0 :: int
     # multiplicity
     mult = 1 :: int
+    # tddft, eom-ccsd, adc(2), adc(2)-x or adc(3)
     method = :: str
     basis = cc-pVDZ :: str
     input_bohr = true :: bool :: [true]
@@ -623,18 +642,12 @@ class QChem(AbinitioBase):
     scf_convergence = 8 :: int
     cc_convergence = 8 :: int
     [method(adc)]
-    # ADC variant, e.g. adc(2), adc(2)-x, adc(3)
+    # ADC variant, e.g. adc(2), adc(2)-x, adc(3); simpler: give it directly
+    # as method above, e.g. method = adc(3)
     method = adc(2) :: str
-    # number of ADC singlet / triplet states Q-Chem solves for; must be
-    # >= nstates (extra roots are buffer states, as for EOM-CCSD).
-    # Q-Chem computes NACs for all pairs of these roots, so keep buffers few.
-    ee_singlets = 0 :: int
-    ee_triplets = 0 :: int
-    scf_convergence = 8 :: int
-    # Davidson limits (Q-Chem defaults 60 / 5 x roots): near-degenerate roots
-    # along a trajectory can need more iterations to converge
-    adc_davidson_maxiter = 150 :: int
-    adc_davidson_maxsubspace = 40 :: int
+""" + _ADC_SETTINGS + "".join(
+        f"    [method({variant})]\n" + _ADC_SETTINGS for variant in ADC_VARIANTS
+    ) + """
     [spin_flip(true)]
     spin_flip = true :: bool :: [true]
     cis_s2_thresh = 120 :: int
@@ -741,7 +754,11 @@ class QChem(AbinitioBase):
         # extra sections ($basis, $solvent, ...) from rem_file, see _setup_nacjob
         self._extra_sections = []
         self._method_name = str(getattr(self.method, "value", self.method))
-        if self._method_name in self._nacjob_methods:
+        # adc(2), adc(2)-x, adc(3) and the older 'adc' all use the ADC code
+        self._method_family = "adc" if self._method_name.startswith("adc") else (
+            self._method_name
+        )
+        if self._method_family in self._nacjob_methods:
             self._setup_nacjob()
 
     def _update_settings(self, config):
@@ -796,7 +813,7 @@ class QChem(AbinitioBase):
                 raise SystemExit("this is a bug")
                 self._do_energy(request)
             return request
-        elif self._method_name in self._nacjob_methods:
+        elif self._method_family in self._nacjob_methods:
             return self._get_nacjob(request)
         raise ValueError("Do not know Method!!")
 
@@ -848,7 +865,7 @@ class QChem(AbinitioBase):
             print(f"    + {section.splitlines()[0].strip()} section from {self.rem_file}")
 
     def _setup_nacjob(self):
-        label, self._nacjob_parser = self._nacjob_methods[self._method_name]
+        label, self._nacjob_parser = self._nacjob_methods[self._method_family]
         self._nacjob_label = label
         rem, source = self._merge_nacjob_rem(label)
 
@@ -888,7 +905,11 @@ class QChem(AbinitioBase):
                 raise SystemExit(f"ADC: sym_ignore must be true{origin('sym_ignore')}")
             fmt = "{}"
             required = {"n_frozen_core": 0, "adc_prop_es2es": "true", "sym_ignore": "true"}
-            rem.setdefault("method", "adc(2)")
+            # method = adc(3) etc. gives the variant directly; the older
+            # method = adc takes it from the inner 'method' setting
+            variant = self._method_name if self._method_name != "adc" else "adc(2)"
+            if "method" not in rem:
+                rem["method"], source["method"] = variant, "spp.inp"
         source.setdefault("method", "default")
         if n_singlets:
             rem["ee_singlets"] = fmt.format(n_singlets)
