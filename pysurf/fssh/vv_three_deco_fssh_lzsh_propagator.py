@@ -66,25 +66,55 @@ class VelocityVerletPropagator:
         acce_old = self.accelerations(state, grad_old)
 
         results.print_head(state)
-        n_output = None if self.tout is None else max(1, round(self.tout / self.dt))
+        n_output = 1 if self.tout is None else max(1, round(self.tout / self.dt))
+        # frame 0: initial conditions
+        self.report(state, results, None, save=True)
         istep = 0
-        while self.t <= self.t_max:
+        while self.t < self.t_max - 1e-8 * self.dt:
             """updating coordinates"""
             crd_new = self.positions(state, acce_old, self.dt)
             """updating accelerations"""
-            grad_new = self.electronic.new_surface(
-                state, results, crd_new, self.t, self.dt
-            )
-            acce_new = self.accelerations(state, grad_new)
-            """updating velocities"""
-            vel_new = self.velocities(state, acce_old, acce_new, self.dt)
+            if getattr(self.electronic, "finishes_velocity", False):
+                # surface hopping: the Verlet velocity step is completed on the
+                # current surface inside new_surface (needed before hopping /
+                # rescaling v(t+dt)); acce_new is for the possibly new state
+                acce_t = acce_old
+                grad_new = self.electronic.new_surface(
+                    state, results, crd_new, self.t, self.dt,
+                    finish_velocity=lambda grad: self.velocities(
+                        state, acce_t, self.accelerations(state, grad), self.dt
+                    ),
+                )
+                acce_new = self.accelerations(state, grad_new)
+                vel_new = state.vel
+            else:
+                grad_new = self.electronic.new_surface(
+                    state, results, crd_new, self.t, self.dt
+                )
+                acce_new = self.accelerations(state, grad_new)
+                """updating velocities"""
+                vel_new = self.velocities(state, acce_old, acce_new, self.dt)
             """updating variables"""
             acce_old = self.update_state(state, acce_new, crd_new, vel_new)
-            if n_output is not None and istep % n_output == 0:
-                results.save_db(self.t, state)
             istep += 1
             self.t += self.dt
+            # print/save only now, so that crd, vel, ekin, energies, populations
+            # and the active state all belong to the same time step
+            self.report(state, results, getattr(self.electronic, "last_sur_hop", None),
+                        save=istep % n_output == 0)
         results.print_bottom(state)
+
+    _no_hop = namedtuple("no_hop", "acc_probs prob aleatory")(0.0, 0.0, 0.0)
+
+    def report(self, state, results, sur_hop, save):
+        state.ekin = self.electronic.cal_ekin(state.mass, state.vel)
+        state.epot = state.ene[state.instate]
+        if state.method == "Born_Oppenheimer":
+            results.print_bh_var(self.t, self.dt, state)
+        else:
+            results.print_var(self.t, self.dt, sur_hop or self._no_hop, state)
+        if save:
+            results.save_db(self.t, state)
 
     def accelerations(self, state, grad):
         if isscalar(state.mass) and isscalar(grad[state.instate]):
@@ -189,12 +219,8 @@ class BornOppenheimer:
 
     def new_surface(self, state, results, crd_new, t, dt):
         grad_new = self.get_gradient(crd_new, state.instate)
-        results.print_bh_var(t, dt, state)  # printing variables
-        if results.save_every_step:
-            results.save_db(t, state)  # save variables in database
         state.ene = self.get_energy(crd_new)
         state.epot = state.ene[state.instate]
-        state.ekin = self.cal_ekin(state.mass, state.vel)
         return grad_new
 
 
@@ -828,30 +854,45 @@ class SurfaceHopping(BornOppenheimer):
             sur_hop = namedtuple("sur_hop", "aleatory prob state_new")
             return sur_hop(aleatory, prob, state_new)
 
-    def new_surface(self, state, results, crd_new, t, dt):
+    # the propagator passes finish_velocity; see VelocityVerletPropagator.run
+    finishes_velocity = True
+
+    def new_surface(self, state, results, crd_new, t, dt, finish_velocity=None):
+        """One step t -> t+dt at the new geometry crd_new.
+
+        Order: (1) energies, gradient of the current state, couplings at t+dt;
+        (2) finish the Verlet step on the current surface -> v(t+dt);
+        (3) propagate the coefficients with vk(t) -> vk(t+dt), vk = v.d;
+        (4) hop, rescaling v(t+dt) with the gap at t+dt;
+        (5) decoherence with the kinetic energy after the hop.
+        Returns the gradient of the (possibly new) active state at t+dt.
+        """
         ene_cou_grad = self.get_ene_cou_grad(crd_new, state.instate)
+        if finish_velocity is not None:
+            state.vel = finish_velocity(ene_cou_grad.grad)
         if self.coupling in ("non_coup", "semi_coup"):
             # LZ scheme or LZ plus nacs scheme
             vk_old = None
-            self.vel_old = state.vel
             propagator = Propagator(state)
             old_state = state.instate
             ise_prop = propagator.new_prob_grad(state, vk_old, ene_cou_grad, dt)
             sur_hop = self.surface_hopping(state, ene_cou_grad, ise_prop.lz)
         elif self.coupling in ("nacs", "wf_overlap"):
-            # Tully scheme
-            vk_old = self.vk_coupl_matrix(state.nac, self.vel_old)
-            self.vel_old = state.vel
+            # Tully scheme; probabilities_tully reads vk_new from state.vk
+            vk_old = state.vk
+            if self.coupling == "nacs":
+                state.vk = self.vk_coupl_matrix(ene_cou_grad.nac, state.vel)
+            else:
+                state.vk = ene_cou_grad.wf_ov
             propagator = Propagator(state)
             grad_probs = propagator.new_prob_grad(state, vk_old, ene_cou_grad, dt)
             old_state = state.instate
             sur_hop = self.surface_hopping(state, ene_cou_grad, grad_probs.probs)
-        state.ekin = self.cal_ekin(state.mass, state.vel)
         state.ene = ene_cou_grad.ene
         state.epot = state.ene[state.instate]
-        if results.save_every_step:
-            results.save_db(t, state)  # save variables in database
-        results.print_var(t, dt, sur_hop, state)  # printing variables
+        state.ekin = self.cal_ekin(state.mass, state.vel)
+        # printed and saved by the propagator after crd/vel are updated
+        self.last_sur_hop = sur_hop
         if self.coupling == "non_coup" or self.coupling == "semi_coup":
             ene_cou_grad = self.get_ene_cou_grad(crd_new, state.instate)
             return ene_cou_grad.grad
@@ -859,9 +900,8 @@ class SurfaceHopping(BornOppenheimer):
         propagator.new_ncoeff(state, grad_probs, sur_hop.hop, sur_hop.att, sur_hop.succ)
         if self.coupling == "nacs":
             state.nac = ene_cou_grad.nac
+            # velocity may have been rescaled/reversed by the hop
             state.vk = self.vk_coupl_matrix(state.nac, state.vel)
-        elif self.coupling == "wf_overlap":
-            state.vk = ene_cou_grad.wf_ov
         if old_state == sur_hop.state_new:
             return grad_probs.grad_new
         else:
