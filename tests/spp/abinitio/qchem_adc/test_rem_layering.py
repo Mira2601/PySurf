@@ -98,7 +98,9 @@ def test_read_qchem_file_errors(tmp_path):
 def test_defaults_only():
     rem = rem_of(written_input())
     assert rem["method"] == "adc(2)" and rem["basis"] == "cc-pvdz"
-    assert rem["set_iter"] == "150" and rem["ee_singlets"] == "3"
+    assert rem["mem_static"] == "2000" and rem["ee_singlets"] == "3"
+    # left out: they do not change the ADC job
+    assert not {"set_iter", "scf_convergence", "purecart"} & set(rem)
     assert "spin_flip" not in rem  # PySurf's spin-flip TDDFT switch, left out
 
 
@@ -107,7 +109,7 @@ def test_user_file_overrides_and_extends_defaults():
     rem = rem_of(text)
     assert rem["basis"] == "aug-cc-pvdz"            # overridden
     assert rem["adc_davidson_maxiter"] == "200"     # added
-    assert rem["set_iter"] == "150"                 # default kept
+    assert rem["mem_static"] == "2000"              # default kept
     assert rem["mem_total"] == "50000"              # default kept
     assert rem["method"] == "adc(2)"                # default kept
     for key, value in [("calc_nac", "2"), ("jobtype", "sp"), ("n_frozen_core", "0"),
