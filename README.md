@@ -80,10 +80,10 @@ The `pysurf-qchem` command sets up a complete FSSH run from one text file: optim
 
 **Requirements:** a Slurm cluster, Python 3.9 or newer with the dependencies listed above, and a Q-Chem build that provides `calc_nac 2` for ADC(2) and EOM-CCSD.
 
-This feature is on the `qchem-rem` branch of this repository:
+It is part of this repository (not of the original `pysurf_fssh`):
 
 ```bash
-git clone -b qchem-rem https://github.com/Mira2601/PySurf.git
+git clone https://github.com/Mira2601/PySurf.git
 alias pysurf-qchem=$PWD/PySurf/bin/pysurf-qchem   # add this to ~/.bashrc with the full path
 ```
 
