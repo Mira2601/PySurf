@@ -1,0 +1,4 @@
+#!/bin/bash
+# pysurf_qchem.py with the Python packages it needs (PYSURF_DEPS to change them)
+export PYTHONPATH="${PYSURF_DEPS:-$HOME/pysurf_pydeps}"
+exec python3 "$(dirname "$(readlink -f "$0")")/pysurf_qchem.py" "$@"

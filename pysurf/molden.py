@@ -159,7 +159,7 @@ def parse_freqs(fh):
 
     while True:
         line = fh.peek()
-        if line is None or "[" in line:
+        if line is None or not line.strip() or "[" in line:
             break
         fh.inc()
         freqs.append(float(line))
@@ -172,7 +172,7 @@ def parse_vibration(fh):
     vibrations = []
     while True:
         line = fh.peek()
-        if line is None or "[" in line or "vibration" in line:
+        if line is None or not line.strip() or "[" in line or "vibration" in line:
             break
         fh.inc()
         x, y, z = line.split()
@@ -185,7 +185,7 @@ def parse_vibrations(fh):
     vibrations = []
     while True:
         line = fh.peek()
-        if "vibration" in line:
+        if line is not None and "vibration" in line:
             fh.inc()
             vibrations.append(parse_vibration(fh))
         else:
@@ -197,7 +197,7 @@ def parse_frcoords(fh):
     coords = []
     while True:
         line = fh.peek()
-        if "[" in line or line is None:
+        if line is None or not line.strip() or "[" in line:
             break
         atom, x, y, z = line.split()
         coords.append([atom, float(x), float(y), float(z)])

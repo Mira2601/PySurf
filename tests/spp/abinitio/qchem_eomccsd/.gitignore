@@ -4,3 +4,4 @@ probe/
 singlets/
 slurm-*.out
 *.log
+run_dev_check.sh
